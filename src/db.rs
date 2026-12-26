@@ -57,5 +57,14 @@ pub async fn init_db(config_dir: &Path) -> Result<SqlitePool, sqlx::Error> {
         }
     }
 
+    // Additive schema upgrades for Calibre metadata.db fields (ignored if already present)
+    for alter in [
+        "ALTER TABLE books ADD COLUMN series TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE books ADD COLUMN series_index REAL NOT NULL DEFAULT 1.0",
+        "ALTER TABLE books ADD COLUMN tags TEXT NOT NULL DEFAULT ''",
+    ] {
+        let _ = sqlx::query(alter).execute(&pool).await;
+    }
+
     Ok(pool)
 }
