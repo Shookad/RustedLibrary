@@ -146,28 +146,36 @@ async function shelves(_, __, live) {
 }
 
 let last = { q: '', html: null };
+const LANGS = [['ara', 'Arabic'], ['eng', 'English'], ['fra', 'French'], ['deu', 'German'], ['spa', 'Spanish'], ['ita', 'Italian'], ['por', 'Portuguese'], ['tur', 'Turkish'], ['fas', 'Persian'], ['rus', 'Russian'], ['nld', 'Dutch'], ['lat', 'Latin'], ['ell', 'Greek'], ['heb', 'Hebrew'], ['pol', 'Polish'], ['swe', 'Swedish'], ['zho', 'Chinese'], ['jpn', 'Japanese']];
+const langName = c => LANGS.find(l => l[0] === c)?.[1] || c;
+
 async function find(q) {
-  const term = q.get('q') || '', direct = q.get('mode') === 'files';
-  main.innerHTML = `<form class="bar" id="s"><input class="grow" type="search" aria-label="Search" dir="auto" placeholder="Title, author or ISBN" ${val('q', term)} required autofocus><button class="primary">Search</button></form>
-    <p class="muted small">${direct ? `Files for “${esc(term)}”. <a href="#/find?q=${encodeURIComponent(term)}">Search book details instead</a>` : `Search for a book, then choose a file to download.${term ? ` <a href="#/find?mode=files&q=${encodeURIComponent(term)}">Search files directly</a>` : ''}`}</p><div id="r"></div><dialog id="d"></dialog>`;
-  $('#s').onsubmit = e => { e.preventDefault(); location.hash = '/find?q=' + encodeURIComponent(e.target.q.value.trim()); };
+  const term = q.get('q') || '', details = q.get('mode') === 'details', L = q.get('lang') || '', F = q.get('format') || '', e = encodeURIComponent;
+  const opt = (v, t, cur) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${t}</option>`;
+  main.innerHTML = `<form class="bar" id="s"><input class="grow" type="search" aria-label="Search" dir="auto" placeholder="Title or author" ${val('q', term)} required autofocus>
+    ${details ? '' : `<select name="lang" aria-label="Language">${opt('', 'Any language', L)}${LANGS.map(l => opt(l[0], l[1], L)).join('')}</select><select name="format" aria-label="Format">${opt('', 'Any format', F)}${opt('epub', 'EPUB', F)}${opt('pdf', 'PDF', F)}</select>`}<button class="primary">Search</button></form>
+    <p class="muted small">${details ? `Details of any book, free or not. <a href="#/find?q=${e(term)}">Search downloads instead</a>` : `Searches every source at once.${term ? ` <a href="#/find?mode=details&q=${e(term)}">Look up book details instead</a>` : ''}`}</p><div id="r"></div><dialog id="d"></dialog>`;
+  const f = $('#s'), submit = () => { const p = new URLSearchParams({ q: f.q.value.trim() }); if (details) p.set('mode', 'details'); else { if (f.lang.value) p.set('lang', f.lang.value); if (f.format.value) p.set('format', f.format.value); } location.hash = '/find?' + p; };
+  f.onsubmit = e => { e.preventDefault(); submit(); };
+  if (!details) f.lang.onchange = f.format.onchange = () => f.q.value.trim() && submit();
   if (!term) return;
-  if (direct) return files($('#r'), term);
+  if (!details) return files($('#r'), term, L, F);
   const R = $('#r'); R.innerHTML = '<p class="muted">Searching…</p>';
-  const v = await api('/discover?q=' + encodeURIComponent(term)); if (!R.isConnected) return;
+  const v = await api('/discover?q=' + e(term)); if (!R.isConnected) return;
   R.innerHTML = v.errors.map(e => `<p class="muted small">${esc(e)}</p>`).join('') + (v.results.map((m, i) => meta(m, m.book_id ? `<a class="btn" href="#/book/${m.book_id}">In library</a>` : `<button data-i="${i}">Find files</button>`)).join('') || '<div class="notice">Nothing found.</div>');
   $$('[data-i]').forEach(x => x.onclick = () => { const m = v.results[x.dataset.i], D = $('#d'), t = `${m.title.split(':')[0]} ${m.authors?.[0] || ''}`.trim();
     D.innerHTML = `<div class="bar"><h1 class="grow" dir="auto">${esc(m.title)}</h1><button id="x">Close</button></div><div id="fr"></div>`; D.showModal(); $('#x').onclick = () => D.close(); files($('#fr'), t); });
 }
-/** Ask every source at once and show each as it answers. */
-function files(R, term) {
-  R.innerHTML = me.sources.map(s => `<h2>${esc(s.name)}</h2><div data-src="${s.id}" class="muted">Searching…</div>`).join('');
+/** One list for the open sources, and one for the owner's indexers. */
+function files(R, term, language = '', format = '') {
+  R.innerHTML = me.sources.map(s => `${me.sources.length > 1 ? `<h2>${esc(s.name)}</h2>` : ''}<div data-src="${s.id}" class="muted" aria-live="polite">Searching…</div>`).join('');
   me.sources.forEach(async s => {
     const el = $(`[data-src="${s.id}"]`, R);
     try {
-      const v = await api(`/releases?source=${s.id}&q=${encodeURIComponent(term)}`);
+      const { results: v, errors } = await api('/releases?' + new URLSearchParams({ source: s.id, q: term, language, format }));
       el.className = 'scroll';
-      el.innerHTML = v.length ? `<table><thead><tr><th>Title</th><th>Format</th><th>Size</th><th>Source</th><th></th></tr></thead><tbody>${v.map((r, i) => `<tr ${i > 14 ? 'hidden' : ''}><td class="wide" dir="auto">${https(r.info_url) ? `<a target="_blank" rel="noreferrer" href="${esc(r.info_url)}">${esc(r.title)}</a>` : esc(r.title)}<div class="muted small">${esc([r.author, r.language].filter(Boolean).join(' · '))}</div></td><td>${esc(r.format.toUpperCase() || '?')}</td><td class="num">${size(r.size)}</td><td>${esc(r.indexer)}${r.seeders != null ? `<div class="muted small">${r.seeders} seeders</div>` : ''}</td><td><button data-g="${esc(r.id)}">${me.acquire ? 'Download' : 'Request'}</button></td></tr>`).join('')}</tbody></table>${v.length > 15 ? `<button class="link more">Show all ${v.length}</button>` : ''}` : '<p class="muted">Nothing found.</p>';
+      const where = r => esc(r.indexer) + (r.also.length ? `<div class="muted small">also ${esc(r.also.join(', '))}</div>` : '') + (r.seeders != null ? `<div class="muted small">${r.seeders} seeders</div>` : '');
+      el.innerHTML = errors.map(e => `<p class="muted small">${esc(e)}</p>`).join('') + (v.length ? `<table><thead><tr><th>Title</th><th>Format</th><th>Size</th><th>Source</th><th></th></tr></thead><tbody>${v.map((r, i) => `<tr ${i > 19 ? 'hidden' : ''}><td class="wide" dir="auto">${https(r.info_url) ? `<a target="_blank" rel="noreferrer" href="${esc(r.info_url)}">${esc(r.title)}</a>` : esc(r.title)}<div class="muted small">${esc([r.author, langName(r.language)].filter(Boolean).join(' · '))}</div></td><td>${esc(r.format.toUpperCase() || '?')}</td><td class="num">${size(r.size)}</td><td>${where(r)}</td><td>${r.book_id ? `<a class="btn" href="#/book/${r.book_id}">In library</a>` : `<button data-g="${esc(r.id)}">${me.acquire ? 'Download' : 'Request'}</button>`}</td></tr>`).join('')}</tbody></table>${v.length > 20 ? `<button class="link more">Show all ${v.length}</button>` : ''}` : `<p class="muted">Nothing found.${language || format ? ' Try any language and format.' : ''}</p>`);
       $('.more', el)?.addEventListener('click', e => { $$('tr[hidden]', el).forEach(t => t.hidden = false); e.target.remove(); });
       $$('[data-g]', el).forEach(b => b.onclick = async () => { const d = await act(b, () => api('/downloads', 'POST', { release_id: b.dataset.g })); if (d) { b.disabled = true; b.textContent = d.status === 'queued' ? 'Queued' : 'Requested'; toast(d.status === 'queued' ? 'Added to Downloads' : 'Sent to an administrator for approval'); } });
     } catch (e) { el.className = 'bad'; el.textContent = e.message; }
@@ -219,7 +227,7 @@ async function account(_, __, live) {
 const ROLES = [[1, 'Administrator'], [2, 'Read and download'], [4, 'Upload'], [8, 'Edit'], [128, 'Delete'], [4096, 'Download new books without approval']];
 async function admin(_, __, live) {
   main.innerHTML = '<p class="muted">Loading…</p>';
-  const [s, us, st, dup, tr] = await Promise.all(['/admin/status', '/admin/users', '/admin/settings', '/admin/duplicates', '/admin/trash'].map(p => api(p))); if (!live()) return;
+  const [s, us, st, dup, tr, fd] = await Promise.all(['/admin/status', '/admin/users', '/admin/settings', '/admin/duplicates', '/admin/trash', '/admin/feeds'].map(p => api(p))); if (!live()) return;
   const S = st.settings, D = st.defaults, mark = v => `<span class="${v === 'ok' ? 'good' : v === 'not set up' || v === 'not installed' ? 'muted' : 'bad'}">${esc(v === 'ok' ? 'Working' : v)}</span>`;
   const f = (l, k, x = '') => `<label><span>${l}</span><input ${val(k, S[k] === true || S[k] === false ? '' : S[k])} placeholder="${esc(S[k] === true ? 'Saved. Leave blank to keep it' : D[k] || '')}" ${x}></label>`;
   main.innerHTML = `<h1>Admin</h1><dl><dt>Books</dt><dd>${s.books}</dd><dt>Free space</dt><dd>${size(s.free_bytes)}</dd><dt>Prowlarr</dt><dd>${mark(s.checks.prowlarr)}</dd><dt>qBittorrent</dt><dd>${mark(s.checks.qbittorrent)}</dd><dt>Downloads folder</dt><dd>${mark(s.checks.downloads_folder)}</dd><dt>Format converter</dt><dd>${mark(s.checks.converter)}</dd></dl>
@@ -227,9 +235,13 @@ async function admin(_, __, live) {
     ${s.missing.length ? `<div class="notice bad">Missing from disk: ${s.missing.map(m => `<a href="#/book/${m.id}">${esc(m.title)}</a> (${esc(m.format)})`).join(', ')}</div>` : ''}
     <h2>Accounts</h2><div class="scroll"><table><tbody>${us.map(u => `<tr><td><b>${esc(u.name)}</b>${u.default_password ? '<div class="small bad">Default password</div>' : ''}</td><td>${ROLES.map(([b, n]) => `<label class="row small"><input type="checkbox" data-u="${u.id}" value="${b}" ${u.role & b ? 'checked' : ''}>${n}</label>`).join('')}</td><td><div class="row"><button data-p="${u.id}" data-n="${esc(u.name)}">Set password</button>${u.id !== me.id ? `<button class="danger" data-x="${u.id}" data-n="${esc(u.name)}">Delete</button>` : ''}</div></td></tr>`).join('')}</tbody></table></div>
     <form class="row" id="nu" style="margin-top:1rem"><input name="name" placeholder="Username" aria-label="Username" autocomplete="off" required><input name="password" type="password" placeholder="Password" aria-label="Password" autocomplete="new-password" minlength="8" required><button>Add account</button></form>
+    <h2>Book catalogues (OPDS)</h2><p class="muted small">Searched together with the built-in sources. Any OPDS 1 catalogue works, such as Standard Ebooks, a publisher, or another Calibre-Web or RustedLibrary.</p>
+    ${fd.length ? `<table><tbody>${fd.map(x => `<tr><td class="wide" dir="auto"><b>${esc(x.name)}</b><div class="muted small">${esc(x.url)}${x.login ? ' · signed in' : ''}</div></td><td><button class="link danger" data-fd="${x.id}">Remove</button></td></tr>`).join('')}</tbody></table>` : ''}
+    <form class="fields" id="fa"><div class="two"><label><span>Name</span><input name="name" autocomplete="off" required></label><label><span>Catalogue address</span><input name="url" type="url" placeholder="https://" required></label></div><div class="two"><label><span>Username (if needed)</span><input name="user" autocomplete="off"></label><label><span>Password</span><input name="password" type="password" autocomplete="off"></label></div><div><button>Add catalogue</button></div></form>
     <h2>Settings</h2><form class="fields" id="se"><label class="check"><input type="checkbox" name="auto_convert" ${S.auto_convert === '0' ? '' : 'checked'}><span>Make an EPUB copy of new MOBI, AZW3, FB2 and DOCX books</span></label>
       ${f('Prowlarr address', 'prowlarr_url')}${f('Prowlarr API key (not needed when its config file is mounted)', 'prowlarr_key', 'type="password" autocomplete="off"')}
       ${f('qBittorrent address', 'qbittorrent_url')}<div class="two">${f('qBittorrent username (blank if it trusts this server)', 'qbittorrent_user', 'autocomplete="off"')}${f('qBittorrent password', 'qbittorrent_password', 'type="password" autocomplete="off"')}</div>${f('Folder for book downloads, as qBittorrent sees it', 'qbittorrent_path')}
+      ${f('OpenAlex key (optional: a free key allows more open-access searches a day)', 'openalex_key', 'type="password" autocomplete="off"')}
       <div class="two">${f('Mail server', 'smtp_host')}${f('Port', 'smtp_port', 'type="number"')}</div><div class="two">${f('Mail username', 'smtp_user', 'autocomplete="off"')}${f('Mail password', 'smtp_password', 'type="password" autocomplete="off"')}</div><div class="two">${f('Sender address', 'smtp_from', 'type="email"')}<label><span>Encryption</span><select name="smtp_tls">${[['starttls', 'STARTTLS (587)'], ['tls', 'TLS (465)'], ['none', 'None']].map(([v, t]) => `<option value="${v}" ${S.smtp_tls === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label></div><div><button class="primary">Save settings</button></div></form>
     ${dup.length ? `<h2>Possible duplicates</h2>${dup.map(g => `<p dir="auto">${g.map(b => `<a href="#/book/${b.id}">${esc(b.title)}</a> <span class="muted small">${b.formats.map(x => x.format.toUpperCase() + ' ' + size(x.size)).join(', ')}</span>`).join(' · ')}</p>`).join('')}` : ''}
     ${tr.length ? `<h2>Trash</h2><p class="muted small">Emptied after two weeks.</p><table><tbody>${tr.map(b => `<tr><td class="wide" dir="auto">${esc(b.title)}<div class="muted small">${esc(b.authors.join(', '))}</div></td><td><button data-r="${b.id}">Restore</button></td></tr>`).join('')}</tbody></table>` : ''}
@@ -239,8 +251,10 @@ async function admin(_, __, live) {
   $$('[data-p]').forEach(x => x.onclick = () => { const D = document.createElement('dialog'); D.style.width = 'min(420px,94vw)'; D.innerHTML = `<form class="fields"><h1>New password for ${esc(x.dataset.n)}</h1><label><span>At least 8 characters</span><input type="password" name="p" minlength="8" autocomplete="new-password" required></label><div class="row"><button class="primary">Save</button><button type="button">Cancel</button></div></form>`; main.append(D); D.showModal(); $('[type=button]', D).onclick = () => D.remove(); $('form', D).onsubmit = e => { e.preventDefault(); act($('.primary', D), async () => { await api('/admin/users/' + x.dataset.p, 'PUT', { password: e.target.p.value }); D.remove(); toast('Password changed'); }); }; });
   $$('[data-x]').forEach(x => x.onclick = () => confirm(`Delete the account “${x.dataset.n}”, with its shelves and reading progress? This cannot be undone.`) && act(x, async () => { await api('/admin/users/' + x.dataset.x, 'DELETE'); go(); }));
   $$('[data-r]').forEach(x => x.onclick = () => act(x, async () => { await api(`/admin/trash/${x.dataset.r}/restore`, 'POST'); toast('Restored'); go(); }));
+  $$('[data-fd]').forEach(x => x.onclick = () => act(x, async () => { await api('/admin/feeds/' + x.dataset.fd, 'DELETE'); go(); }));
+  $('#fa').onsubmit = e => { e.preventDefault(); act($('button', e.target), async () => { const r = await api('/admin/feeds', 'POST', Object.fromEntries(new FormData(e.target))); toast('Catalogue added: ' + r.search); go(); }); };
   $('#nu').onsubmit = e => { e.preventDefault(); act($('button', e.target), async () => { await api('/admin/users', 'POST', { name: e.target.name.value, password: e.target.password.value, role: 2 }); go(); }); };
-  $('#se').onsubmit = e => { e.preventDefault(); act($('.primary', e.target), async () => { const b = Object.fromEntries(new FormData(e.target)); b.auto_convert = e.target.auto_convert.checked ? '1' : '0'; for (const k of ['prowlarr_key', 'qbittorrent_password', 'smtp_password']) if (!b[k]) delete b[k]; await api('/admin/settings', 'PUT', b); me = await api('/me'); toast('Settings saved'); go(); }); };
+  $('#se').onsubmit = e => { e.preventDefault(); act($('.primary', e.target), async () => { const b = Object.fromEntries(new FormData(e.target)); b.auto_convert = e.target.auto_convert.checked ? '1' : '0'; for (const k of ['prowlarr_key', 'qbittorrent_password', 'smtp_password', 'openalex_key']) if (!b[k]) delete b[k]; await api('/admin/settings', 'PUT', b); me = await api('/me'); toast('Settings saved'); go(); }); };
 }
 
 $('#out').onclick = () => act(null, async () => { await api('/logout', 'POST'); location.href = '/login'; });

@@ -1,21 +1,20 @@
 //! Finding books and downloading them (the Shelfmark half): metadata search,
 //! release search per source, a download queue and import into the library.
 //!
-//! Sources: Project Gutenberg and the Internet Archive's unrestricted texts
-//! directly, and whatever indexers the owner has set up in Prowlarr, fetched
-//! through qBittorrent.
+//! Sources: the open catalogues in `search.rs` directly, and whatever indexers
+//! the owner has set up in Prowlarr, fetched through qBittorrent.
 
 use anyhow::{bail, Context, Result};
 use futures::StreamExt;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 use crate::downloads::{self, DownloadConfig};
-use crate::{extract, ingest, store, App};
+use crate::{extract, ingest, search, store, App};
 
 const MAX_DOWNLOAD: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -25,8 +24,25 @@ pub enum Fetch {
     /// A direct file link on the source's own site.
     Http { url: String },
     /// An Internet Archive item; the file is chosen when the download starts.
-    Archive { id: String },
+    Archive {
+        id: String,
+        #[serde(default)]
+        prefer: String,
+    },
+    /// A file in a catalogue the administrator added.
+    Opds { feed: String, url: String },
+    /// A link found in an index, which could point anywhere on the internet.
+    Public { url: String },
     Torrent { url: String },
+}
+
+/// Another place to get the same book, used when the first one fails.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Spare {
+    pub source: String,
+    pub indexer: String,
+    pub format: String,
+    pub fetch: Fetch,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -41,17 +57,21 @@ pub struct Release {
     pub language: String,
     pub info_url: String,
     pub fetch: Fetch,
+    #[serde(default)]
+    pub alternates: Vec<Spare>,
+    #[serde(default)]
+    pub score: i64,
 }
 
-fn s(v: &Value, k: &str) -> String {
+pub fn s(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or_default().to_string()
 }
 
-fn first(v: &Value, k: &str) -> String {
+pub fn first(v: &Value, k: &str) -> String {
     v[k].as_str().or_else(|| v[k][0].as_str()).unwrap_or_default().to_string()
 }
 
-async fn get_json(app: &App, url: &str, limit: u64) -> Result<Value> {
+pub async fn get_json(app: &App, url: &str, limit: u64) -> Result<Value> {
     let r = app.http.get(url).timeout(Duration::from_secs(limit)).send().await.map_err(|e| e.without_url())?;
     if !r.status().is_success() {
         bail!("HTTP {}", r.status().as_u16());
@@ -138,53 +158,6 @@ pub async fn fetch_cover(app: &App, url: &str) -> Result<Vec<u8>> {
 
 // ---------- Release search ----------
 
-async fn gutenberg(app: &App, q: &str) -> Result<Vec<Release>> {
-    let url = format!("https://www.gutenberg.org/ebooks/search.opds/?query={}", urlencoding::encode(q));
-    let xml = app.http.get(url).timeout(Duration::from_secs(25)).send().await?.error_for_status()?.text().await?;
-    Ok(parse_gutenberg_opds(&xml))
-}
-
-fn parse_gutenberg_opds(xml: &str) -> Vec<Release> {
-    let tag = |e: &str, name: &str| {
-        let body = e.split_once(&format!("<{name}"))?.1.split_once('>')?.1.split_once(&format!("</{name}>"))?.0;
-        Some(quick_xml::escape::unescape(body).map(|c| c.into_owned()).unwrap_or_else(|_| body.to_string()))
-    };
-    xml.split("<entry>").skip(1).filter_map(|e| {
-        let id: u64 = tag(e, "id")?.strip_prefix("https://www.gutenberg.org/ebooks/")?.trim_end_matches(".opds").parse().ok()?;
-        Some(Release {
-            source: "gutenberg".into(),
-            indexer: "Project Gutenberg".into(),
-            title: tag(e, "title")?.split_whitespace().collect::<Vec<_>>().join(" "),
-            author: tag(e, "content").unwrap_or_default(),
-            format: "epub".into(),
-            size: 0,
-            seeders: None,
-            language: String::new(),
-            info_url: format!("https://www.gutenberg.org/ebooks/{id}"),
-            fetch: Fetch::Http { url: format!("https://www.gutenberg.org/ebooks/{id}.epub3.images") },
-        })
-    }).collect()
-}
-
-async fn archive(app: &App, q: &str) -> Result<Vec<Release>> {
-    let words: String = q.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
-    let query = format!("({}) AND mediatype:texts AND format:(EPUB OR \"Text PDF\") AND NOT access-restricted-item:true AND NOT collection:(inlibrary OR printdisabled)", words.split_whitespace().collect::<Vec<_>>().join(" "));
-    let url = format!("https://archive.org/advancedsearch.php?q={}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=language&fl[]=item_size&sort[]=downloads+desc&rows=25&output=json", urlencoding::encode(&query));
-    let v = get_json(app, &url, 40).await?;
-    Ok(v["response"]["docs"].as_array().into_iter().flatten().map(|d| Release {
-        source: "archive".into(),
-        indexer: "Internet Archive".into(),
-        title: first(d, "title"),
-        author: first(d, "creator"),
-        format: "epub/pdf".into(),
-        size: 0,
-        seeders: None,
-        language: first(d, "language"),
-        info_url: format!("https://archive.org/details/{}", s(d, "identifier")),
-        fetch: Fetch::Archive { id: s(d, "identifier") },
-    }).collect())
-}
-
 /// Download settings: the environment, overridden by the settings page. The
 /// Prowlarr key may also come from Prowlarr's own config file.
 async fn config(app: &App) -> DownloadConfig {
@@ -212,22 +185,27 @@ async fn prowlarr(app: &App, q: &str) -> Result<Vec<Release>> {
         let url = h.magnet_url.or(h.download_url).or(Some(h.guid)).filter(|u| u.starts_with("magnet:") || u.starts_with("http"))?;
         Some(Release {
             source: "prowlarr".into(), indexer: h.indexer, title: h.title, author: String::new(), format: h.format.unwrap_or_default(),
-            size: h.size as i64, seeders: Some(h.seeders as i64), language: String::new(), info_url: h.info_url, fetch: Fetch::Torrent { url },
+            size: h.size as i64, seeders: Some(h.seeders as i64), language: String::new(), info_url: h.info_url, fetch: Fetch::Torrent { url }, alternates: vec![], score: 0,
         })
     }).take(150).collect())
 }
 
-pub async fn releases(app: &App, source: &str, q: &str) -> Result<Vec<Release>> {
+/// Search the open sources together, or the owner's indexers.
+pub async fn releases(app: &App, source: &str, q: &str, f: &search::Filter) -> Result<(Vec<Release>, Vec<String>)> {
     match source {
-        "gutenberg" => gutenberg(app, q).await,
-        "archive" => archive(app, q).await,
-        "prowlarr" => prowlarr(app, q).await,
+        "open" => Ok(search::open(app, q, f).await),
+        "prowlarr" => {
+            let mut v = prowlarr(app, q).await?;
+            // Indexers often do not state the format; keep those.
+            v.retain(|r| f.format.is_empty() || r.format.is_empty() || r.format.eq_ignore_ascii_case(&f.format));
+            Ok((v, vec![]))
+        }
         _ => bail!("unknown source"),
     }
 }
 
 pub async fn sources(app: &App) -> Vec<Value> {
-    let mut v = vec![json!({"id": "gutenberg", "name": "Project Gutenberg"}), json!({"id": "archive", "name": "Internet Archive"})];
+    let mut v = vec![json!({"id": "open", "name": "Free and open books"})];
     let c = config(app).await;
     if c.prowlarr_url.is_some() && c.prowlarr_api_key.is_some() && c.qbit_url.is_some() {
         v.push(json!({"id": "prowlarr", "name": "Prowlarr"}));
@@ -306,25 +284,75 @@ fn tmp_dir(app: &App) -> PathBuf {
     app.cfg.ingest_dir.join(".rl-tmp")
 }
 
+/// Download from the first copy that works.
 async fn direct(app: &App, id: i64, rel: &Release) -> Result<()> {
     let _slot = app.download_slots.acquire().await?;
-    let (url, format) = match &rel.fetch {
-        Fetch::Http { url } => (url.clone(), rel.format.clone()),
-        Fetch::Archive { id } => {
+    let main = Spare { source: rel.source.clone(), indexer: rel.indexer.clone(), format: rel.format.clone(), fetch: rel.fetch.clone() };
+    let mut errors: Vec<String> = vec![];
+    for c in std::iter::once(&main).chain(&rel.alternates) {
+        let files = match locate(app, c).await {
+            Ok(f) => f,
+            Err(e) => {
+                errors.push(format!("{}: {e:#}", c.indexer));
+                continue;
+            }
+        };
+        for (req, format) in files {
+            if status(app, id).await.as_deref() == Some("cancelled") {
+                return Ok(());
+            }
+            if !errors.is_empty() {
+                set(app, id, "downloading", 0.0, format!("Trying another copy ({})", c.indexer)).await;
+            }
+            match fetch_one(app, id, rel, req, &format).await {
+                Ok(book) => return finish(app, id, book).await,
+                Err(e) => {
+                    let e = format!("{}: {e:#}", c.indexer);
+                    if !errors.contains(&e) {
+                        errors.push(e);
+                    }
+                }
+            }
+        }
+    }
+    bail!("{}", errors.join("; "))
+}
+
+/// The files to try for one copy, best first.
+async fn locate(app: &App, c: &Spare) -> Result<Vec<(reqwest::RequestBuilder, String)>> {
+    Ok(match &c.fetch {
+        Fetch::Http { url } => vec![(app.http.get(url), c.format.clone())],
+        Fetch::Public { url } => vec![(app.http_public.get(search::public_url(url)?), c.format.clone())],
+        Fetch::Opds { feed, url } => {
+            let f = search::feeds(app).await.into_iter().find(|f| f.id == *feed).context("this catalogue has been removed")?;
+            vec![(search::feed_request(app, &f, url)?, c.format.clone())]
+        }
+        Fetch::Archive { id, prefer } => {
             let v = get_json(app, &format!("https://archive.org/metadata/{}", urlencoding::encode(id)), 30).await?;
             let files: Vec<&Value> = v["files"].as_array().into_iter().flatten().filter(|f| f["private"] != "true").collect();
-            let pick = ["epub", "pdf"].iter().find_map(|x| {
+            let out: Vec<_> = ["epub", "pdf"].iter().filter(|x| prefer.is_empty() || prefer == *x).filter_map(|x| {
                 files.iter().filter(|f| s(f, "name").to_lowercase().ends_with(&format!(".{x}")) && !s(f, "format").contains("LCP") && !s(f, "format").contains("ACS"))
                     .min_by_key(|f| s(f, "name").contains("_text.pdf"))
-                    .map(|f| (s(f, "name"), x.to_string()))
-            });
-            let (name, x) = pick.context("this item has no freely downloadable EPUB or PDF")?;
-            let path: Vec<String> = name.split('/').map(|p| urlencoding::encode(p).into_owned()).collect();
-            (format!("https://archive.org/download/{}/{}", urlencoding::encode(id), path.join("/")), x)
+                    .map(|f| {
+                        let path: Vec<String> = s(f, "name").split('/').map(|p| urlencoding::encode(p).into_owned()).collect();
+                        (app.http.get(format!("https://archive.org/download/{}/{}", urlencoding::encode(id), path.join("/"))), x.to_string())
+                    })
+            }).collect();
+            if out.is_empty() {
+                bail!("this item has no freely downloadable EPUB or PDF");
+            }
+            out
         }
         Fetch::Torrent { .. } => bail!("not a direct download"),
-    };
-    let r = app.http.get(&url).send().await?.error_for_status()?;
+    })
+}
+
+async fn fetch_one(app: &App, id: i64, rel: &Release, req: reqwest::RequestBuilder, format: &str) -> Result<i64> {
+    // Wikisource builds the book first, which takes a while for long ones.
+    let r = tokio::time::timeout(Duration::from_secs(180), req.send()).await.context("no answer")?.map_err(|e| e.without_url())?;
+    if !r.status().is_success() {
+        bail!("HTTP {}", r.status().as_u16());
+    }
     let total = r.content_length().unwrap_or(0);
     if total > MAX_DOWNLOAD {
         bail!("the file is too large");
@@ -337,7 +365,7 @@ async fn direct(app: &App, id: i64, rel: &Release) -> Result<()> {
         let mut f = tokio::fs::File::create(&file).await?;
         let (mut got, mut shown, mut st) = (0u64, std::time::Instant::now(), r.bytes_stream());
         while let Some(c) = tokio::time::timeout(Duration::from_secs(120), st.next()).await.context("the download stalled")? {
-            let c = c?;
+            let c = c.map_err(|e| e.without_url())?;
             got += c.len() as u64;
             if got > MAX_DOWNLOAD {
                 bail!("the file is too large");
@@ -356,13 +384,14 @@ async fn direct(app: &App, id: i64, rel: &Release) -> Result<()> {
             bail!("the download was cut short ({got} of {total} bytes)");
         }
         drop(f);
-        check_magic(&file, &format)?;
+        let (p, x) = (file.clone(), format.to_string());
+        tokio::task::spawn_blocking(move || search::check_book(&p, &x)).await??;
         set(app, id, "importing", 1.0, String::new()).await;
         let hint = ingest::Hint { title: rel.title.clone(), author: rel.author.clone(), prefer_name: false };
         ingest::import(app, &file, &format!("{}.{format}", rel.title), hint).await
     }.await;
     let _ = tokio::fs::remove_file(&file).await;
-    finish(app, id, res?.id()).await
+    Ok(res?.id())
 }
 
 async fn finish(app: &App, id: i64, book: i64) -> Result<()> {
@@ -370,22 +399,6 @@ async fn finish(app: &App, id: i64, book: i64) -> Result<()> {
         c.execute("UPDATE downloads SET status = 'done', progress = 1, message = '', book_id = ?, updated = ? WHERE id = ?", params![book, store::now(), id])?;
         Ok(())
     }).await
-}
-
-/// Error pages are often served with status 200; check it really is a book.
-fn check_magic(p: &Path, format: &str) -> Result<()> {
-    use std::io::Read;
-    let mut b = [0u8; 8];
-    let n = std::fs::File::open(p)?.read(&mut b)?;
-    let ok = match format {
-        "epub" | "cbz" | "kepub" => b[..n].starts_with(b"PK"),
-        "pdf" => b[..n].starts_with(b"%PDF"),
-        _ => n > 0,
-    };
-    if !ok {
-        bail!("the source returned something that is not a {} file", format.to_uppercase());
-    }
-    Ok(())
 }
 
 // ---------- qBittorrent ----------
@@ -598,15 +611,6 @@ pub async fn check(app: &App) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn gutenberg_opds() {
-        let xml = r#"<feed><title>x</title><entry><id>https://www.gutenberg.org/ebooks/subjects/search.opds/?query=a</id><title>Subjects</title></entry>
-<entry><id>https://www.gutenberg.org/ebooks/11.opds</id><title>Alice &amp; Co</title><content type="text">Lewis Carroll</content></entry></feed>"#;
-        let r = parse_gutenberg_opds(xml);
-        assert_eq!(r.len(), 1);
-        assert_eq!((r[0].title.as_str(), r[0].author.as_str()), ("Alice & Co", "Lewis Carroll"));
-    }
 
     #[test]
     fn choosing_files() {

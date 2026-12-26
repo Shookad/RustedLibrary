@@ -9,6 +9,7 @@ mod extras;
 mod ingest;
 mod kepub;
 mod opds;
+mod search;
 mod store;
 
 use anyhow::{Context, Result};
@@ -33,6 +34,8 @@ pub struct Inner {
     lib: Mutex<Connection>,
     pub http: reqwest::Client,
     pub http_no_redirect: reqwest::Client,
+    /// Cannot reach the local network; for links found in search results.
+    pub http_public: reqwest::Client,
     pub has_converter: bool,
     /// Tells this server's torrents apart from another instance's.
     pub instance: String,
@@ -157,6 +160,8 @@ fn router(app: App) -> Router {
         .route("/downloads/{id}/{action}", post(api::download_action))
         .route("/admin/users", get(api::users).post(api::new_user))
         .route("/admin/users/{id}", put(api::edit_user).delete(api::delete_user))
+        .route("/admin/feeds", get(api::feeds).post(api::add_feed))
+        .route("/admin/feeds/{id}", axum::routing::delete(api::delete_feed))
         .route("/admin/settings", get(api::settings).put(api::save_settings))
         .route("/admin/status", get(api::status))
         .route("/admin/adopt", post(api::adopt))
@@ -246,19 +251,15 @@ async fn main() -> Result<()> {
         i
     });
     let lib = calibre::open(&cfg.library_dir)?;
-    let client = |p| {
-        reqwest::Client::builder()
-            .user_agent(concat!("RustedLibrary/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(15))
-            .redirect(p)
-            .build()
-    };
+    let builder = || reqwest::Client::builder().user_agent(concat!("RustedLibrary/", env!("CARGO_PKG_VERSION"))).connect_timeout(Duration::from_secs(15));
+    let client = |p| builder().redirect(p).build();
     let has_converter = extract::has_program("ebook-convert");
     let app = App(Arc::new(Inner {
         db: Mutex::new(db),
         lib: Mutex::new(lib),
         http: client(reqwest::redirect::Policy::limited(10))?,
         http_no_redirect: client(reqwest::redirect::Policy::none())?,
+        http_public: search::public_client(builder())?,
         has_converter,
         instance,
         dummy_hash: auth::hash_password(&auth::random_token()),

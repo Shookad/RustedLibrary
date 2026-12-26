@@ -16,7 +16,7 @@ use tower::ServiceExt;
 use crate::auth::{self, ClientIp};
 use crate::calibre::{self, Book, Meta};
 use crate::store::{self, User, ROLE_ACQUIRE, ROLE_ADMIN, ROLE_DELETE, ROLE_DOWNLOAD, ROLE_EDIT, ROLE_UPLOAD};
-use crate::{acquire, extract, extras, ingest, App, Error};
+use crate::{acquire, extract, extras, ingest, search, App, Error};
 
 type R<T = Json<Value>> = Result<T, Error>;
 
@@ -610,6 +610,10 @@ pub struct Q {
     q: String,
     #[serde(default)]
     source: String,
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    format: String,
 }
 
 pub async fn discover(State(app): State<App>, _u: User, Query(q): Query<Q>) -> R {
@@ -630,25 +634,71 @@ pub async fn releases(State(app): State<App>, _u: User, Query(q): Query<Q>) -> R
     if q.q.trim().is_empty() {
         return Err(bad("Type something to search for"));
     }
-    let v = acquire::releases(&app, &q.source, q.q.trim()).await.map_err(|e| Error::new(StatusCode::BAD_GATEWAY, &format!("{e:#}")))?;
+    let f = search::Filter::new(&q.language, &q.format).map_err(|e| bad(&e.to_string()))?;
+    let (v, errs) = acquire::releases(&app, &q.source, q.q.trim(), &f).await.map_err(|e| Error::new(StatusCode::BAD_GATEWAY, &format!("{e:#}")))?;
+    let keys: Vec<(String, String)> = v.iter().map(|r| (r.title.clone(), r.author.clone())).collect();
+    let owned = app.lib(move |c| keys.iter().map(|(t, a)| calibre::find_same(c, t, a)).collect::<anyhow::Result<Vec<_>>>()).await?;
     // Download links can hold indexer keys, so clients get an opaque id
     // instead. It also means nobody can hand the server a URL of their own.
     let mut cache = app.releases.lock().unwrap();
     cache.retain(|_, (t, _)| t.elapsed().as_secs() < 3600);
     let out: Vec<Value> = v
         .into_iter()
-        .map(|r| {
+        .zip(owned)
+        .map(|(r, own)| {
             let id = auth::random_token()[..24].to_string();
             let mut j = json!(r);
             if let Some(o) = j.as_object_mut() {
                 o.remove("fetch");
+                o.remove("alternates");
             }
+            let mut also: Vec<&str> = r.alternates.iter().map(|a| a.indexer.as_str()).filter(|n| *n != r.indexer).collect();
+            also.dedup();
+            j["also"] = json!(also);
+            j["book_id"] = json!(own);
             j["id"] = json!(id);
             cache.insert(id, (std::time::Instant::now(), r));
             j
         })
         .collect();
-    Ok(Json(json!(out)))
+    Ok(Json(json!({"results": out, "errors": errs})))
+}
+
+pub async fn feeds(State(app): State<App>, u: User) -> R {
+    u.require(ROLE_ADMIN)?;
+    // Passwords are never sent back.
+    Ok(Json(json!(search::feeds(&app).await.iter().map(|f| json!({"id": f.id, "name": f.name, "url": f.url, "login": !f.user.is_empty()})).collect::<Vec<_>>())))
+}
+
+pub async fn add_feed(State(app): State<App>, u: User, Json(mut p): Json<search::Feed>) -> R {
+    u.require(ROLE_ADMIN)?;
+    p.url = p.url.trim().to_string();
+    p.name = p.name.trim().to_string();
+    if p.name.is_empty() {
+        return Err(bad("Give the catalogue a name"));
+    }
+    if reqwest::Url::parse(&p.url).is_ok_and(|u| !u.username().is_empty() || u.password().is_some()) {
+        return Err(bad("Put the username and password in their own fields, not in the address"));
+    }
+    let how = search::check_feed(&app, &p).await.map_err(|e| bad(&format!("Could not use this catalogue: {e:#}")))?;
+    p.id = auth::random_token()[..8].to_string();
+    save_feeds(&app, move |v| v.push(p)).await?;
+    Ok(Json(json!({"ok": true, "search": how})))
+}
+
+pub async fn delete_feed(State(app): State<App>, u: User, Path(id): Path<String>) -> R {
+    u.require(ROLE_ADMIN)?;
+    save_feeds(&app, move |v| v.retain(|f| f.id != id)).await?;
+    Ok(ok())
+}
+
+async fn save_feeds(app: &App, edit: impl FnOnce(&mut Vec<search::Feed>) + std::marker::Send + 'static) -> anyhow::Result<()> {
+    app.db(move |c| {
+        let mut v: Vec<search::Feed> = store::setting(c, "opds_feeds").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        edit(&mut v);
+        store::set_setting(c, "opds_feeds", &serde_json::to_string(&v)?)?;
+        Ok(())
+    }).await
 }
 
 #[derive(Deserialize)]
@@ -785,7 +835,7 @@ pub async fn delete_user(State(app): State<App>, u: User, Path(id): Path<i64>) -
 
 const SETTINGS: &[&str] = &[
     "auto_convert", "prowlarr_url", "prowlarr_key", "qbittorrent_url", "qbittorrent_user", "qbittorrent_password", "qbittorrent_path",
-    "smtp_host", "smtp_port", "smtp_user", "smtp_password", "smtp_from", "smtp_tls",
+    "smtp_host", "smtp_port", "smtp_user", "smtp_password", "smtp_from", "smtp_tls", "openalex_key",
 ];
 
 fn secret(k: &str) -> bool {

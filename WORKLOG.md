@@ -1,5 +1,14 @@
 # Worklog — RustedLibrary
 
+## 2026-12-26 — `v0.3.0` (One search over all open sources)
+
+- New `src/search.rs`: Project Gutenberg, Wikisource, Internet Archive, OpenAlex and custom OPDS 1 catalogues searched together, scored, and merged when title, author and language agree. Copies in an unknown language are not merged with known ones, so a spare copy is never a translation.
+- Titles are compared without accents, Arabic vowel marks and the letter variants people type interchangeably.
+- Downloads are checked (real EPUB with text, no copy protection, complete PDF) and fall back to the next copy.
+- DOAB and OAPEN refuse automated requests from home addresses, so OpenAlex is used instead, limited to books with an open licence. It allows about 100 searches a day per address without a key.
+- Links from OpenAlex, and catalogue links to other sites, go through a client that cannot reach the local network.
+- OPDS logins use Basic authentication; Digest and OPDS 2 (JSON) are not supported.
+
 ## 2026-12-25 — `v0.2.0` (Full replacement for Calibre-Web Automated and Shelfmark)
 
 Builds on 1.1 (`feat/prowlarr-qbit-downloads`): the Prowlarr search, ranking and format detection in `src/downloads.rs` and its environment names are kept. The rest changed because it needed logins and a writable library.
