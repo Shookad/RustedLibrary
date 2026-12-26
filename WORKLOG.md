@@ -7,6 +7,7 @@
 - Downloads are checked (real EPUB with text, no copy protection, complete PDF) and fall back to the next copy.
 - DOAB and OAPEN refuse automated requests from home addresses, so OpenAlex is used instead, limited to books with an open licence. It allows about 100 searches a day per address without a key.
 - Links from OpenAlex, and catalogue links to other sites, go through a client that cannot reach the local network.
+- The Internet Archive is limited to partner-library scans and books dated 1930 or earlier; its user uploads include copyrighted books labelled as free.
 - OPDS logins use Basic authentication; Digest and OPDS 2 (JSON) are not supported.
 
 ## 2026-12-25 — `v0.2.0` (Full replacement for Calibre-Web Automated and Shelfmark)

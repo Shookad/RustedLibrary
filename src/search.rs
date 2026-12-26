@@ -191,6 +191,10 @@ pub async fn open(app: &App, q: &str, f: &Filter) -> (Vec<Release>, Vec<String>)
         }
     }
     let mut v = merge(all);
+    // Matches found only inside a text are noise next to real title matches.
+    if v.first().is_some_and(|r| r.score >= 75) {
+        v.retain(|r| r.score > 50);
+    }
     v.truncate(120);
     (v, errs)
 }
@@ -241,10 +245,14 @@ fn parse_gutenberg(xml: &str, language: &str) -> Vec<Hit> {
     }).collect()
 }
 
+/// Anyone can upload to the Internet Archive and label it free, so only scans
+/// from its partner libraries and books old enough to be out of copyright.
+const ARCHIVE_FREE: &str = "(collection:(americana OR toronto OR europeanlibraries OR gutenberg OR library_of_congress OR smithsonian OR biodiversity OR medicalheritagelibrary OR wellcomelibrary) OR date:[0001-01-01 TO 1930-12-31])";
+
 async fn archive(app: &App, q: &str, f: &Filter) -> Result<Vec<Hit>> {
     let words: String = q.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     let formats = match f.format.as_str() { "epub" => "EPUB", "pdf" => "\"Text PDF\"", _ => "(EPUB OR \"Text PDF\")" };
-    let mut query = format!("({}) AND mediatype:texts AND format:{formats} AND NOT access-restricted-item:true AND NOT collection:(inlibrary OR printdisabled)", words.split_whitespace().collect::<Vec<_>>().join(" "));
+    let mut query = format!("({}) AND mediatype:texts AND format:{formats} AND NOT access-restricted-item:true AND NOT collection:(inlibrary OR printdisabled) AND {ARCHIVE_FREE}", words.split_whitespace().collect::<Vec<_>>().join(" "));
     if let Some(l) = lang(&f.language) {
         query += &format!(" AND language:({} OR {} OR {})", l.0, l.2, l.3);
     }
@@ -282,7 +290,7 @@ async fn wikisource(app: &App, q: &str, f: &Filter) -> Result<Vec<Hit>> {
         let mut pages: Vec<&Value> = v["query"]["pages"].as_array().into_iter().flatten().collect();
         pages.sort_by_key(|p| p["index"].as_i64());
         let lists: Vec<String> = pages.iter().filter(|p| p["categories"].is_array()).map(|p| s(p, "title")).collect();
-        for page in works(pages.iter().map(|p| s(p, "title")).collect()).into_iter().filter(|w| !lists.contains(w)).take(12) {
+        for page in works(pages.iter().map(|p| s(p, "title")).collect()).into_iter().filter(|w| !lists.contains(w) && !w.ends_with("(éditions)")).take(12) {
             let title = match page.split_once('/') { Some((t, e)) => format!("{t} ({e})"), None => page.clone() };
             let info = format!("https://{l}.wikisource.org/wiki/{}", page.replace(' ', "_").split('/').map(|p| urlencoding::encode(p).into_owned()).collect::<Vec<_>>().join("/"));
             let url = format!("https://ws-export.wmcloud.org/?lang={l}&format=epub-3&page={}", urlencoding::encode(&page));
