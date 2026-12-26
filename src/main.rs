@@ -1,481 +1,307 @@
+mod acquire;
+mod api;
+mod auth;
 mod calibre;
-mod db;
+mod config;
 mod downloads;
-mod epub;
+mod extract;
+mod extras;
+mod ingest;
+mod kepub;
 mod opds;
-mod scanner;
-mod search;
-mod ui;
+mod store;
 
+use anyhow::{Context, Result};
 use axum::{
-    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
+    extract::DefaultBodyLimit,
     http::{header, StatusCode},
-    response::{Html, IntoResponse},
-    routing::{delete, get, post},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post, put},
     Json, Router,
 };
-use serde::Deserialize;
-use serde_json::{json, Value};
-use sqlx::{Row, SqlitePool};
+use rusqlite::Connection;
+use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+
+pub struct Inner {
+    pub cfg: config::Config,
+    db: Mutex<Connection>,
+    lib: Mutex<Connection>,
+    pub http: reqwest::Client,
+    pub http_no_redirect: reqwest::Client,
+    pub has_converter: bool,
+    /// Tells this server's torrents apart from another instance's.
+    pub instance: String,
+    pub dummy_hash: String,
+    pub hash_slots: Semaphore,
+    pub convert_slot: Semaphore,
+    pub download_slots: Semaphore,
+    pub import_lock: tokio::sync::Mutex<()>,
+    pub failures: Mutex<HashMap<String, Vec<Instant>>>,
+    pub login_cache: Mutex<HashMap<String, Instant>>,
+    pub releases: Mutex<HashMap<String, (Instant, acquire::Release)>>,
+}
 
 #[derive(Clone)]
-pub struct AppState {
-    pub db: SqlitePool,
-    pub http: reqwest::Client,
-    pub library_dir: PathBuf,
-    pub ingest_dir: PathBuf,
+pub struct App(Arc<Inner>);
+
+impl std::ops::Deref for App {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+
+impl App {
+    async fn with<T: Send + 'static>(&self, pick: fn(&Inner) -> &Mutex<Connection>, f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static) -> Result<T> {
+        let me = self.0.clone();
+        tokio::task::spawn_blocking(move || f(&mut pick(&me).lock().unwrap_or_else(|e| e.into_inner()))).await?
+    }
+    /// Run a query on RustedLibrary's database.
+    pub async fn db<T: Send + 'static>(&self, f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static) -> Result<T> {
+        self.with(|i| &i.db, f).await
+    }
+    /// Run a query on the Calibre library.
+    pub async fn lib<T: Send + 'static>(&self, f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static) -> Result<T> {
+        self.with(|i| &i.lib, f).await
+    }
+    pub async fn setting(&self, key: &str) -> Option<String> {
+        let k = key.to_string();
+        self.db(move |c| Ok(store::setting(c, &k))).await.ok().flatten()
+    }
+    pub fn event(&self, level: &'static str, message: String) {
+        let app = self.clone();
+        tokio::spawn(async move {
+            let _ = app.db(move |c| Ok(store::event(c, level, &message))).await;
+        });
+    }
+}
+
+#[derive(Debug)]
+pub struct Error(pub StatusCode, pub String);
+
+impl Error {
+    pub fn new(s: StatusCode, m: &str) -> Self {
+        Self(s, m.to_string())
+    }
+    pub fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "Not found")
+    }
+}
+
+impl From<anyhow::Error> for Error {
+    fn from(e: anyhow::Error) -> Self {
+        tracing::error!("{e:#}");
+        Self(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({"error": self.1}))).into_response()
+    }
+}
+
+const CSP: &str = "default-src 'self'; img-src 'self' https: data: blob:; style-src 'self' 'unsafe-inline' blob:; font-src 'self' data: blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'";
+
+fn page(html: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_SECURITY_POLICY, CSP), (header::CACHE_CONTROL, "no-cache")], Html(html))
+}
+
+async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    let (ty, body): (&str, &[u8]) = match name.as_str() {
+        "app.js" => ("text/javascript; charset=utf-8", include_bytes!("../static/app.js")),
+        "login.js" => ("text/javascript; charset=utf-8", include_bytes!("../static/login.js")),
+        "reader.js" => ("text/javascript; charset=utf-8", include_bytes!("../static/reader.js")),
+        "style.css" => ("text/css; charset=utf-8", include_bytes!("../static/style.css")),
+        "epub.min.js" => ("text/javascript; charset=utf-8", include_bytes!("../static/vendor/epub.min.js")),
+        "jszip.min.js" => ("text/javascript; charset=utf-8", include_bytes!("../static/vendor/jszip.min.js")),
+        "icon.svg" => ("image/svg+xml", include_bytes!("../static/icon.svg")),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    ([(header::CONTENT_TYPE, ty), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+fn router(app: App) -> Router {
+    let api = Router::new()
+        .route("/version", get(api::version))
+        .route("/login", post(api::login))
+        .route("/logout", post(api::logout))
+        .route("/setup", post(api::setup))
+        .route("/me", get(api::me).put(api::update_me))
+        .route("/me/api-key", post(api::new_api_key).delete(api::delete_api_key))
+        .route("/books", get(api::list))
+        .route("/books/{id}", get(api::get).patch(api::edit).delete(api::remove))
+        .route("/books/{id}/download", get(api::download))
+        .route("/books/{id}/kepub", get(api::kepub))
+        .route("/books/{id}/file/{format}", get(api::file).delete(api::remove_format))
+        .route("/books/{id}/formats", post(api::add_format))
+        .route("/books/{id}/cover", get(api::cover).post(api::upload_cover))
+        .route("/books/{id}/convert", post(api::convert))
+        .route("/books/{id}/send", post(api::send))
+        .route("/books/{id}/reading", put(api::set_reading))
+        .route("/books/{id}/pages", get(api::pages))
+        .route("/books/{id}/pages/{n}", get(api::page))
+        .route("/browse/{kind}", get(api::browse))
+        .route("/shelves", get(api::shelves).post(api::new_shelf))
+        .route("/shelves/{id}", put(api::edit_shelf).delete(api::delete_shelf))
+        .route("/shelves/{id}/books/{book}", put(api::shelve).delete(api::unshelve))
+        .route("/upload", post(api::upload))
+        .route("/discover", get(api::discover))
+        .route("/releases", get(api::releases))
+        .route("/downloads", get(api::downloads).post(api::new_download))
+        .route("/downloads/{id}/{action}", post(api::download_action))
+        .route("/admin/users", get(api::users).post(api::new_user))
+        .route("/admin/users/{id}", put(api::edit_user).delete(api::delete_user))
+        .route("/admin/settings", get(api::settings).put(api::save_settings))
+        .route("/admin/status", get(api::status))
+        .route("/admin/adopt", post(api::adopt))
+        .route("/admin/duplicates", get(api::duplicates))
+        .route("/admin/trash", get(api::trash))
+        .route("/admin/trash/{id}/restore", post(api::restore))
+        .fallback(|| async { Error::not_found() });
+    let opds = Router::new()
+        .route("/", get(opds::root))
+        .route("/osd", get(opds::osd))
+        .route("/new", get(opds::new))
+        .route("/books", get(opds::all))
+        .route("/unread", get(opds::unread))
+        .route("/search", get(opds::search_q))
+        .route("/search/{q}", get(opds::search_path))
+        .route("/browse/{kind}", get(opds::browse))
+        .route("/browse/{kind}/{id}", get(opds::browse_one))
+        .route("/shelves", get(opds::shelves))
+        .route("/shelves/{id}", get(opds::shelf))
+        .route("/cover/{id}", get(api::cover))
+        .route("/download/{id}/{format}", get(api::file));
+    let ko = Router::new()
+        .route("/users/create", post(extras::ko_register))
+        .route("/users/auth", get(extras::ko_auth))
+        .route("/syncs/progress", put(extras::ko_put))
+        .route("/syncs/progress/{doc}", get(extras::ko_get));
+    Router::new()
+        .route("/", get(|| async { page(include_str!("../static/index.html")) }))
+        .route("/login", get(|| async { page(include_str!("../static/login.html")) }))
+        .route("/read/{id}", get(|| async { page(include_str!("../static/reader.html")) }))
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/static/{name}", get(asset))
+        .nest("/api", api)
+        .route("/opds/", get(opds::root))
+        .nest("/opds", opds)
+        .nest("/kosync", ko)
+        .layer(axum::middleware::from_fn_with_state(app.clone(), auth::gate))
+        .layer(DefaultBodyLimit::max(1024 * 1024 * 1024))
+        .layer(tower_http::compression::CompressionLayer::new())
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .with_state(app)
+}
+
+/// `rusted-library set-password <user> [--create-admin]`
+fn cli_set_password(c: &Connection, args: &[String]) -> Result<()> {
+    let name = args.iter().find(|a| !a.starts_with("--")).context("usage: set-password <user> [--create-admin]")?;
+    let pw = if std::io::stdin().is_terminal() {
+        let a = rpassword::prompt_password("New password: ")?;
+        if a != rpassword::prompt_password("Repeat: ")? {
+            anyhow::bail!("the passwords do not match");
+        }
+        a
+    } else {
+        let mut s = String::new();
+        std::io::stdin().read_line(&mut s)?;
+        s.trim_end_matches(['\n', '\r']).to_string()
+    };
+    if pw.chars().count() < 8 {
+        anyhow::bail!("use at least 8 characters");
+    }
+    if !store::set_password(c, name, &auth::hash_password(&pw), args.iter().any(|a| a == "--create-admin"))? {
+        anyhow::bail!("no user called {name}; add --create-admin to create it");
+    }
+    println!("Password set for {name}.");
+    Ok(())
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "rusted_library=info,tower_http=info".into()),
-        )
+        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "rusted_library=info".into()))
         .init();
-
-    let port: u16 = std::env::var("RL_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8083);
-    let secondary_port: Option<u16> = std::env::var("RL_SECONDARY_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .or(Some(8084));
-
-    let library_dir = PathBuf::from(
-        std::env::var("RL_LIBRARY_DIR").unwrap_or_else(|_| "/calibre-library".to_string()),
-    );
-    let ingest_dir = PathBuf::from(
-        std::env::var("RL_INGEST_DIR").unwrap_or_else(|_| "/cwa-book-ingest".to_string()),
-    );
-    let config_dir = PathBuf::from(
-        std::env::var("RL_CONFIG_DIR").unwrap_or_else(|_| "/config".to_string()),
-    );
-
-    let pool = db::init_db(&config_dir)
-        .await
-        .expect("Failed to initialize SQLite database");
-
-    let initial_count = scanner::scan_library(&pool, &library_dir).await.unwrap_or(0);
-    let calibre_synced = calibre::sync_calibre_into_db(&pool, &library_dir).await.unwrap_or(0);
-    tracing::info!(
-        "Indexed {} book(s) from {} ({} enriched from Calibre metadata.db)",
-        initial_count,
-        library_dir.display(),
-        calibre_synced
-    );
-
-    let http = reqwest::Client::builder()
-        .user_agent("RustedLibrary/0.1.0")
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .expect("reqwest client");
-
-    let state = AppState {
-        db: pool,
-        http,
-        library_dir,
-        ingest_dir,
+    let cfg = config::Config::from_env();
+    let db = store::open(&cfg.config_dir).context("opening the RustedLibrary database")?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("set-password") {
+        return cli_set_password(&db, &args[1..]);
+    }
+    match store::import_calibre_web_users(&db, &cfg.import_app_db) {
+        Ok(0) => {}
+        Ok(n) => store::event(&db, "info", &format!("Imported {n} account(s) from Calibre-Web")),
+        Err(e) => store::event(&db, "error", &format!("Could not import Calibre-Web accounts: {e:#}")),
+    }
+    let instance = store::setting(&db, "instance").unwrap_or_else(|| {
+        let i = auth::random_token()[..6].to_string();
+        let _ = store::set_setting(&db, "instance", &i);
+        i
+    });
+    let lib = calibre::open(&cfg.library_dir)?;
+    let client = |p| {
+        reqwest::Client::builder()
+            .user_agent(concat!("RustedLibrary/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(15))
+            .redirect(p)
+            .build()
     };
-
-    // Background auto-ingest watcher (replaces cwa-ingest-service)
-    let ingest_state = state.clone();
+    let has_converter = extract::has_program("ebook-convert");
+    let app = App(Arc::new(Inner {
+        db: Mutex::new(db),
+        lib: Mutex::new(lib),
+        http: client(reqwest::redirect::Policy::limited(10))?,
+        http_no_redirect: client(reqwest::redirect::Policy::none())?,
+        has_converter,
+        instance,
+        dummy_hash: auth::hash_password(&auth::random_token()),
+        hash_slots: Semaphore::new(2),
+        convert_slot: Semaphore::new(1),
+        download_slots: Semaphore::new(3),
+        import_lock: tokio::sync::Mutex::new(()),
+        failures: Default::default(),
+        login_cache: Default::default(),
+        releases: Default::default(),
+        cfg,
+    }));
+    // Unfinished uploads from before a restart.
+    let _ = std::fs::remove_dir_all(app.cfg.ingest_dir.join(".rl-uploads"));
+    tokio::spawn(ingest::watch(app.clone()));
+    tokio::spawn(acquire::worker(app.clone()));
+    let lib_dir = app.cfg.library_dir.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        let mut t = tokio::time::interval(Duration::from_secs(86400));
         loop {
-            interval.tick().await;
-            let moved = scanner::ingest_once(
-                &ingest_state.db,
-                &ingest_state.ingest_dir,
-                &ingest_state.library_dir,
-            )
-            .await;
-            if moved > 0 {
-                tracing::info!("Auto-ingested {} book(s)", moved);
-            }
+            t.tick().await;
+            let d = lib_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || ingest::purge_trash(&d)).await;
         }
     });
 
-    let app = Router::new()
-        .route("/", get(index_handler))
-        .route("/api/version", get(version_handler))
-        .route("/api/books", get(list_books))
-        .route("/api/books/{id}", delete(delete_book))
-        .route("/api/books/{id}/download", get(download_book))
-        .route("/api/books/{id}/cover", get(serve_cover))
-        .route("/api/books/{id}/read", get(read_book))
-        .route("/api/books/{id}/kepub", get(download_kepub))
-        .route("/api/scan", post(rescan_handler))
-        .route("/api/upload", post(upload_handler))
-        .route("/api/search", get(search::search_books))
-        .route("/api/prowlarr/search", get(prowlarr_search_handler))
-        .route("/api/downloads/send", post(send_download_handler))
-        .route("/api/downloads/status", get(downloads_status_handler))
-        .route("/api/requests", get(list_requests).post(search::create_request))
-        .route("/api/upstream-update", get(upstream_update_handler))
-        .route("/opds", get(opds::opds_root))
-        .route("/opds/", get(opds::opds_root))
-        .route("/opds/books", get(opds::opds_books))
-        .layer(DefaultBodyLimit::max(512 * 1024 * 1024)) // 512 MB uploads
-        .layer(CompressionLayer::new())
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
-        .with_state(state);
-
-    if let Some(p2) = secondary_port {
-        if p2 != port {
-            let app2 = app.clone();
-            tokio::spawn(async move {
-                let addr2 = SocketAddr::from(([0, 0, 0, 0], p2));
-                if let Ok(listener2) = tokio::net::TcpListener::bind(addr2).await {
-                    tracing::info!("RustedLibrary secondary listener (Shelfmark port) on http://{}", addr2);
-                    let _ = axum::serve(listener2, app2).await;
-                }
-            });
-        }
+    let books = app.lib(|c| Ok(c.query_row("SELECT count(*) FROM books", [], |r| r.get::<_, i64>(0))?)).await?;
+    tracing::info!("{books} book(s) in {}; converter: {}", app.cfg.library_dir.display(), if has_converter { "yes" } else { "no" });
+    let svc = router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    if let Some(p) = app.cfg.secondary_port {
+        let l = tokio::net::TcpListener::bind(("0.0.0.0", p)).await?;
+        let s = svc.clone();
+        tokio::spawn(async move { axum::serve(l, s).await });
     }
-
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    tracing::info!("RustedLibrary listening on http://{}", addr);
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("Failed to bind port");
-    axum::serve(listener, app).await.expect("Server error");
-}
-
-async fn index_handler() -> impl IntoResponse {
-    Html(ui::INDEX_HTML)
-}
-
-async fn version_handler() -> impl IntoResponse {
-    Json(json!({
-        "name": "RustedLibrary",
-        "version": env!("CARGO_PKG_VERSION"),
-        "runtime": "rust"
-    }))
-}
-
-#[derive(Deserialize)]
-struct BookQuery {
-    q: Option<String>,
-}
-
-async fn list_books(State(state): State<AppState>, Query(query): Query<BookQuery>) -> impl IntoResponse {
-    let q = query.q.unwrap_or_default().trim().to_string();
-    let rows = if q.is_empty() {
-        sqlx::query("SELECT id, title, author, format, file_size, description, cover_url, series, series_index, tags, added_at FROM books ORDER BY id DESC")
-            .fetch_all(&state.db)
-            .await
-            .unwrap_or_default()
-    } else {
-        let like = format!("%{q}%");
-        sqlx::query(
-            "SELECT id, title, author, format, file_size, description, cover_url, series, series_index, tags, added_at FROM books
-             WHERE title LIKE ? OR author LIKE ? OR format LIKE ? OR series LIKE ? OR tags LIKE ? ORDER BY id DESC",
-        )
-        .bind(&like)
-        .bind(&like)
-        .bind(&like)
-        .bind(&like)
-        .bind(&like)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default()
-    };
-
-    let results: Vec<Value> = rows
-        .into_iter()
-        .map(|r| {
-            let id: i64 = r.get("id");
-            let cover_path: String = r.get("cover_url");
-            let has_cover = !cover_path.is_empty();
-            json!({
-                "id": id,
-                "title": r.get::<String, _>("title"),
-                "author": r.get::<String, _>("author"),
-                "format": r.get::<String, _>("format"),
-                "file_size": r.get::<i64, _>("file_size"),
-                "description": r.get::<String, _>("description"),
-                "series": r.get::<String, _>("series"),
-                "series_index": r.get::<f64, _>("series_index"),
-                "tags": r.get::<String, _>("tags"),
-                "has_cover": has_cover,
-                "cover_url": if has_cover { Some(format!("/api/books/{id}/cover")) } else { None },
-                "added_at": r.get::<String, _>("added_at"),
-            })
+    let l = tokio::net::TcpListener::bind(("0.0.0.0", app.cfg.port)).await?;
+    tracing::info!("listening on port {}", app.cfg.port);
+    axum::serve(l, svc)
+        .with_graceful_shutdown(async {
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
+            tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+            // Open streams must not hold up a container restart.
+            tokio::spawn(async { tokio::time::sleep(Duration::from_secs(5)).await; std::process::exit(0) });
         })
-        .collect();
-
-    Json(json!({
-        "count": results.len(),
-        "results": results
-    }))
-}
-
-async fn serve_cover(State(state): State<AppState>, Path(id): Path<i64>) -> impl IntoResponse {
-    let row: Option<(String,)> = sqlx::query_as("SELECT cover_url FROM books WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
-    let Some((cover_path,)) = row else {
-        return (StatusCode::NOT_FOUND, "Cover not found").into_response();
-    };
-    if cover_path.is_empty() {
-        return (StatusCode::NOT_FOUND, "Cover not found").into_response();
-    }
-    match tokio::fs::read(&cover_path).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "image/jpeg".to_string()),
-                (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "Cover file missing").into_response(),
-    }
-}
-
-async fn delete_book(State(state): State<AppState>, Path(id): Path<i64>) -> impl IntoResponse {
-    let _ = sqlx::query("DELETE FROM books WHERE id = ?")
-        .bind(id)
-        .execute(&state.db)
-        .await;
-    StatusCode::NO_CONTENT
-}
-
-async fn fetch_book_path(state: &AppState, id: i64) -> Option<(String, String)> {
-    sqlx::query_as::<_, (String, String)>("SELECT file_path, format FROM books WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten()
-}
-
-async fn download_book(State(state): State<AppState>, Path(id): Path<i64>) -> impl IntoResponse {
-    let Some((path_str, _)) = fetch_book_path(&state, id).await else {
-        return (StatusCode::NOT_FOUND, "Book not found").into_response();
-    };
-    let path = PathBuf::from(&path_str);
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("book")
-        .to_string();
-    let encoded_fname = urlencoding::encode(&fname);
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => {
-            let mime = mime_guess::from_path(&path).first_or_octet_stream();
-            (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, mime.as_ref().to_string()),
-                    (
-                        header::CONTENT_DISPOSITION,
-                        format!("attachment; filename*=UTF-8''{encoded_fname}"),
-                    ),
-                ],
-                bytes,
-            )
-                .into_response()
-        }
-        Err(_) => (StatusCode::NOT_FOUND, "File missing on disk").into_response(),
-    }
-}
-
-async fn read_book(State(state): State<AppState>, Path(id): Path<i64>) -> impl IntoResponse {
-    let Some((path_str, _)) = fetch_book_path(&state, id).await else {
-        return (StatusCode::NOT_FOUND, "Book not found").into_response();
-    };
-    let path = PathBuf::from(&path_str);
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => {
-            let mime = mime_guess::from_path(&path).first_or_octet_stream();
-            (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, mime.as_ref().to_string()),
-                    (header::CONTENT_DISPOSITION, "inline".to_string()),
-                ],
-                bytes,
-            )
-                .into_response()
-        }
-        Err(_) => (StatusCode::NOT_FOUND, "File missing on disk").into_response(),
-    }
-}
-
-async fn download_kepub(State(state): State<AppState>, Path(id): Path<i64>) -> impl IntoResponse {
-    let Some((path_str, format)) = fetch_book_path(&state, id).await else {
-        return (StatusCode::NOT_FOUND, "Book not found").into_response();
-    };
-    if format != "epub" {
-        return (StatusCode::BAD_REQUEST, "KEPUB conversion requires an EPUB file").into_response();
-    }
-    let path = PathBuf::from(&path_str);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("book");
-    let raw_out = format!("{stem}.kepub.epub");
-    let out_name = urlencoding::encode(&raw_out);
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => match epub::epub_to_kepub_bytes(&bytes) {
-            Ok(kepub_bytes) => (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, "application/epub+zip".to_string()),
-                    (
-                        header::CONTENT_DISPOSITION,
-                        format!("attachment; filename*=UTF-8''{out_name}"),
-                    ),
-                ],
-                kepub_bytes,
-            )
-                .into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-        },
-        Err(_) => (StatusCode::NOT_FOUND, "File missing on disk").into_response(),
-    }
-}
-
-async fn rescan_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let count = scanner::scan_library(&state.db, &state.library_dir)
-        .await
-        .unwrap_or(0);
-    let enriched = calibre::sync_calibre_into_db(&state.db, &state.library_dir)
-        .await
-        .unwrap_or(0);
-    Json(json!({"indexed": count, "calibre_enriched": enriched}))
-}
-
-async fn upload_handler(State(state): State<AppState>, mut multipart: Multipart) -> impl IntoResponse {
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let Some(fname) = field.file_name().map(str::to_string) else {
-            continue;
-        };
-        let safe_name = fname.replace(['/', '\\'], "_");
-        let dst = state.library_dir.join(&safe_name);
-        if !scanner::is_book_file(&dst) {
-            return Json(json!({"error": "Unsupported file format"}));
-        }
-        match field.bytes().await {
-            Ok(bytes) => {
-                let _ = tokio::fs::create_dir_all(&state.library_dir).await;
-                if let Err(e) = tokio::fs::write(&dst, &bytes).await {
-                    return Json(json!({"error": e.to_string()}));
-                }
-                let _ = scanner::scan_library(&state.db, &state.library_dir).await;
-                return Json(json!({"status": "uploaded", "filename": safe_name}));
-            }
-            Err(e) => return Json(json!({"error": e.to_string()})),
-        }
-    }
-    Json(json!({"error": "No file provided"}))
-}
-
-async fn list_requests(State(state): State<AppState>) -> impl IntoResponse {
-    let rows = sqlx::query(
-        "SELECT id, title, author, isbn, source, status, created_at FROM requests ORDER BY id DESC",
-    )
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|r| {
-            json!({
-                "id": r.get::<i64, _>("id"),
-                "title": r.get::<String, _>("title"),
-                "author": r.get::<String, _>("author"),
-                "isbn": r.get::<String, _>("isbn"),
-                "source": r.get::<String, _>("source"),
-                "status": r.get::<String, _>("status"),
-                "created_at": r.get::<String, _>("created_at"),
-            })
-        })
-        .collect();
-    Json(items)
-}
-
-async fn prowlarr_search_handler(
-    State(state): State<AppState>,
-    Query(query): Query<BookQuery>,
-) -> impl IntoResponse {
-    let q = query.q.unwrap_or_default();
-    if q.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Missing query parameter q"}))).into_response();
-    }
-    let cfg = downloads::DownloadConfig::from_env();
-    match downloads::search_prowlarr(&state.http, &cfg, &q).await {
-        Ok(hits) => (StatusCode::OK, Json(json!({"query": q, "count": hits.len(), "results": hits}))).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct SendDownloadPayload {
-    url: String,
-    filename: Option<String>,
-    #[serde(default)]
-    direct: bool,
-}
-
-async fn send_download_handler(
-    State(state): State<AppState>,
-    Json(p): Json<SendDownloadPayload>,
-) -> impl IntoResponse {
-    let cfg = downloads::DownloadConfig::from_env();
-    if p.direct || (!p.url.starts_with("magnet:") && p.filename.is_some()) {
-        let fname = p.filename.as_deref().unwrap_or("book.epub");
-        match downloads::atomic_download_to_ingest(&state.http, &p.url, fname, &state.ingest_dir).await {
-            Ok(path) => (StatusCode::OK, Json(json!({"status": "downloaded", "path": path.to_string_lossy()}))).into_response(),
-            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
-        }
-    } else {
-        match downloads::send_to_qbittorrent(&state.http, &cfg, &p.url).await {
-            Ok(()) => (StatusCode::OK, Json(json!({"status": "sent_to_qbittorrent", "category": cfg.qbit_category}))).into_response(),
-            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
-        }
-    }
-}
-
-async fn downloads_status_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let cfg = downloads::DownloadConfig::from_env();
-    match downloads::list_qbit_book_torrents(&state.http, &cfg).await {
-        Ok(items) => (StatusCode::OK, Json(json!({"count": items.len(), "torrents": items}))).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
-    }
-}
-
-async fn upstream_update_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let repos = [
-        ("calibre-web-automated", "crocodilestick/Calibre-Web-Automated"),
-        ("shelfmark", "calibrain/shelfmark"),
-    ];
-    let mut out = Vec::new();
-    for (name, repo) in repos {
-        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-        let latest = match state
-            .http
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await
-        {
-            Ok(r) => r
-                .json::<Value>()
-                .await
-                .ok()
-                .and_then(|v| v.get("tag_name").and_then(|t| t.as_str()).map(str::to_string)),
-            Err(_) => None,
-        };
-        out.push(json!({"name": name, "repo": repo, "latest": latest}));
-    }
-    Json(json!({"upstreams": out}))
+        .await?;
+    Ok(())
 }
