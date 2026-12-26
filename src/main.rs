@@ -1,3 +1,4 @@
+mod calibre;
 mod db;
 mod downloads;
 mod epub;
@@ -60,7 +61,13 @@ async fn main() {
         .expect("Failed to initialize SQLite database");
 
     let initial_count = scanner::scan_library(&pool, &library_dir).await.unwrap_or(0);
-    tracing::info!("Indexed {} book(s) from {}", initial_count, library_dir.display());
+    let calibre_synced = calibre::sync_calibre_into_db(&pool, &library_dir).await.unwrap_or(0);
+    tracing::info!(
+        "Indexed {} book(s) from {} ({} enriched from Calibre metadata.db)",
+        initial_count,
+        library_dir.display(),
+        calibre_synced
+    );
 
     let http = reqwest::Client::builder()
         .user_agent("RustedLibrary/0.1.0")
@@ -99,6 +106,7 @@ async fn main() {
         .route("/api/books", get(list_books))
         .route("/api/books/{id}", delete(delete_book))
         .route("/api/books/{id}/download", get(download_book))
+        .route("/api/books/{id}/cover", get(serve_cover))
         .route("/api/books/{id}/read", get(read_book))
         .route("/api/books/{id}/kepub", get(download_kepub))
         .route("/api/scan", post(rescan_handler))
@@ -159,16 +167,18 @@ struct BookQuery {
 async fn list_books(State(state): State<AppState>, Query(query): Query<BookQuery>) -> impl IntoResponse {
     let q = query.q.unwrap_or_default().trim().to_string();
     let rows = if q.is_empty() {
-        sqlx::query("SELECT id, title, author, format, file_size, added_at FROM books ORDER BY id DESC")
+        sqlx::query("SELECT id, title, author, format, file_size, description, cover_url, series, series_index, tags, added_at FROM books ORDER BY id DESC")
             .fetch_all(&state.db)
             .await
             .unwrap_or_default()
     } else {
         let like = format!("%{q}%");
         sqlx::query(
-            "SELECT id, title, author, format, file_size, added_at FROM books
-             WHERE title LIKE ? OR author LIKE ? OR format LIKE ? ORDER BY id DESC",
+            "SELECT id, title, author, format, file_size, description, cover_url, series, series_index, tags, added_at FROM books
+             WHERE title LIKE ? OR author LIKE ? OR format LIKE ? OR series LIKE ? OR tags LIKE ? ORDER BY id DESC",
         )
+        .bind(&like)
+        .bind(&like)
         .bind(&like)
         .bind(&like)
         .bind(&like)
@@ -180,12 +190,21 @@ async fn list_books(State(state): State<AppState>, Query(query): Query<BookQuery
     let results: Vec<Value> = rows
         .into_iter()
         .map(|r| {
+            let id: i64 = r.get("id");
+            let cover_path: String = r.get("cover_url");
+            let has_cover = !cover_path.is_empty();
             json!({
-                "id": r.get::<i64, _>("id"),
+                "id": id,
                 "title": r.get::<String, _>("title"),
                 "author": r.get::<String, _>("author"),
                 "format": r.get::<String, _>("format"),
                 "file_size": r.get::<i64, _>("file_size"),
+                "description": r.get::<String, _>("description"),
+                "series": r.get::<String, _>("series"),
+                "series_index": r.get::<f64, _>("series_index"),
+                "tags": r.get::<String, _>("tags"),
+                "has_cover": has_cover,
+                "cover_url": if has_cover { Some(format!("/api/books/{id}/cover")) } else { None },
                 "added_at": r.get::<String, _>("added_at"),
             })
         })
@@ -195,6 +214,33 @@ async fn list_books(State(state): State<AppState>, Query(query): Query<BookQuery
         "count": results.len(),
         "results": results
     }))
+}
+
+async fn serve_cover(State(state): State<AppState>, Path(id): Path<i64>) -> impl IntoResponse {
+    let row: Option<(String,)> = sqlx::query_as("SELECT cover_url FROM books WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+    let Some((cover_path,)) = row else {
+        return (StatusCode::NOT_FOUND, "Cover not found").into_response();
+    };
+    if cover_path.is_empty() {
+        return (StatusCode::NOT_FOUND, "Cover not found").into_response();
+    }
+    match tokio::fs::read(&cover_path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/jpeg".to_string()),
+                (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "Cover file missing").into_response(),
+    }
 }
 
 async fn delete_book(State(state): State<AppState>, Path(id): Path<i64>) -> impl IntoResponse {
@@ -302,7 +348,10 @@ async fn rescan_handler(State(state): State<AppState>) -> impl IntoResponse {
     let count = scanner::scan_library(&state.db, &state.library_dir)
         .await
         .unwrap_or(0);
-    Json(json!({"indexed": count}))
+    let enriched = calibre::sync_calibre_into_db(&state.db, &state.library_dir)
+        .await
+        .unwrap_or(0);
+    Json(json!({"indexed": count, "calibre_enriched": enriched}))
 }
 
 async fn upload_handler(State(state): State<AppState>, mut multipart: Multipart) -> impl IntoResponse {

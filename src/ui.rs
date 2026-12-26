@@ -119,12 +119,15 @@ async function loadBooks() {
   grid.innerHTML = data.results.map(b => `
     <div class="card">
       <div>
+        ${b.has_cover ? `<img class="cover" src="${esc(b.cover_url)}" loading="lazy" alt="" style="margin-bottom:8px;"/>` : ''}
         <h3 dir="auto">${esc(b.title)}</h3>
         <div class="meta">
           <span>${esc(b.author)}</span>
           <span class="badge">${esc(b.format)}</span>
           <span>${fmtSize(b.file_size)}</span>
+          ${b.series ? `<span>${esc(b.series)} #${b.series_index}</span>` : ''}
         </div>
+        ${b.tags ? `<div class="meta" style="margin-top:6px;">${b.tags.split(',').map(t => `<span class="badge">${esc(t.trim())}</span>`).join('')}</div>` : ''}
       </div>
       <div class="actions">
         <a class="btn" href="/api/books/${b.id}/download">Download</a>
