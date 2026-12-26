@@ -1,4 +1,5 @@
 mod db;
+mod downloads;
 mod epub;
 mod opds;
 mod scanner;
@@ -103,6 +104,9 @@ async fn main() {
         .route("/api/scan", post(rescan_handler))
         .route("/api/upload", post(upload_handler))
         .route("/api/search", get(search::search_books))
+        .route("/api/prowlarr/search", get(prowlarr_search_handler))
+        .route("/api/downloads/send", post(send_download_handler))
+        .route("/api/downloads/status", get(downloads_status_handler))
         .route("/api/requests", get(list_requests).post(search::create_request))
         .route("/api/upstream-update", get(upstream_update_handler))
         .route("/opds", get(opds::opds_root))
@@ -348,6 +352,56 @@ async fn list_requests(State(state): State<AppState>) -> impl IntoResponse {
         })
         .collect();
     Json(items)
+}
+
+async fn prowlarr_search_handler(
+    State(state): State<AppState>,
+    Query(query): Query<BookQuery>,
+) -> impl IntoResponse {
+    let q = query.q.unwrap_or_default();
+    if q.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Missing query parameter q"}))).into_response();
+    }
+    let cfg = downloads::DownloadConfig::from_env();
+    match downloads::search_prowlarr(&state.http, &cfg, &q).await {
+        Ok(hits) => (StatusCode::OK, Json(json!({"query": q, "count": hits.len(), "results": hits}))).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SendDownloadPayload {
+    url: String,
+    filename: Option<String>,
+    #[serde(default)]
+    direct: bool,
+}
+
+async fn send_download_handler(
+    State(state): State<AppState>,
+    Json(p): Json<SendDownloadPayload>,
+) -> impl IntoResponse {
+    let cfg = downloads::DownloadConfig::from_env();
+    if p.direct || (!p.url.starts_with("magnet:") && p.filename.is_some()) {
+        let fname = p.filename.as_deref().unwrap_or("book.epub");
+        match downloads::atomic_download_to_ingest(&state.http, &p.url, fname, &state.ingest_dir).await {
+            Ok(path) => (StatusCode::OK, Json(json!({"status": "downloaded", "path": path.to_string_lossy()}))).into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
+        }
+    } else {
+        match downloads::send_to_qbittorrent(&state.http, &cfg, &p.url).await {
+            Ok(()) => (StatusCode::OK, Json(json!({"status": "sent_to_qbittorrent", "category": cfg.qbit_category}))).into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
+        }
+    }
+}
+
+async fn downloads_status_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = downloads::DownloadConfig::from_env();
+    match downloads::list_qbit_book_torrents(&state.http, &cfg).await {
+        Ok(items) => (StatusCode::OK, Json(json!({"count": items.len(), "torrents": items}))).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
+    }
 }
 
 async fn upstream_update_handler(State(state): State<AppState>) -> impl IntoResponse {
