@@ -1,5 +1,15 @@
 # Worklog — RustedLibrary
 
+## 2026-12-25 — `v0.2.0` (Full replacement for Calibre-Web Automated and Shelfmark)
+
+Builds on 1.1 (`feat/prowlarr-qbit-downloads`): the Prowlarr search, ranking and format detection in `src/downloads.rs` and its environment names are kept. The rest changed because it needed logins and a writable library.
+
+- Every route needs an account. In 0.1.0 and 1.1 anyone who could reach the port could list, download, upload and delete books, and `/api/downloads/send` fetched any URL it was given. Downloads now use server-side release ids.
+- Calibre's `metadata.db` is the library, read and written directly, instead of a copy synced into a second database. This needs SQL functions that `sqlx` cannot register, hence `rusqlite`.
+- Torrents save to qBittorrent's own folder and finished books are copied. Saving into the ingest folder would have moved files away from a seeding torrent, and qBittorrent cannot see that path.
+- New: accounts, shelves, reading progress, EPUB and comic readers, editing, trash, duplicates, uploads with checks, conversion, email to e-reader, KOReader sync, download queue with approval, OPDS search and paging.
+- Tests: unit tests plus an end-to-end run against a copy of the real library and stand-ins for Prowlarr, qBittorrent and a mail server.
+
 ## 2026-12-25 — `v0.1.0` (Initial Unified Rust Rewrite of CWA + Shelfmark & Live Migration)
 
 - **Analysis (`ct105`):**
